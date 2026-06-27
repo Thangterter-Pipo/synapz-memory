@@ -2,9 +2,11 @@
 //!
 //! Manages long-term memory for the Antigravity agent via Supabase cloud + local JSON queue.
 
+mod fusion;
 mod queue;
 mod supabase;
 
+pub use fusion::FusionWeights;
 pub use queue::MemoryQueue;
 pub use supabase::SupabaseMemory;
 
@@ -194,6 +196,45 @@ impl MemoryBrain {
     /// Aggregate stats (counts by category/agent, importance distribution).
     pub async fn stats(&self) -> Result<serde_json::Value> {
         self.supabase.stats().await
+    }
+
+    /// Tag-linking recall: memories related to `seed` by shared category — an
+    /// embedding-free associative jump (no LLM, no entity graph). Pass a memory's
+    /// `category` to pull its "neighbors".
+    pub async fn recall_linked(&self, category: &str, limit: usize) -> Result<Vec<Memory>> {
+        self.supabase.recall_by_category(category, limit).await
+    }
+
+    /// **Hybrid recall** — the smart-recall path. Runs keyword + semantic + recency
+    /// retrieval, fuses them with Reciprocal Rank Fusion (importance-boosted), then
+    /// MMR-reranks for diversity so you don't get near-duplicate results.
+    ///
+    /// Robust by design: any one retriever failing (e.g. semantic when the embeddings
+    /// endpoint is down) just drops that signal — the others still produce a ranked list.
+    /// Fully offline, it fuses the ranked local-queue scan with recency.
+    ///
+    /// Weights come from `FusionWeights::from_env()` (`SYNAPZ_RRF_K`, `SYNAPZ_W_IMPORTANCE`,
+    /// `SYNAPZ_MMR_LAMBDA`) so behavior is tunable without code changes.
+    pub async fn hybrid_recall(&self, query: &str, limit: usize) -> Result<Vec<Memory>> {
+        let w = FusionWeights::from_env();
+        // Over-fetch per retriever so fusion + MMR have room to work.
+        let fetch = (limit * 3).max(10);
+
+        let mut lists: Vec<Vec<Memory>> = Vec::new();
+
+        // 1. Keyword (cloud, falls back to ranked local queue on error).
+        lists.push(self.recall(query, fetch).await.unwrap_or_default());
+
+        // 2. Semantic (cloud-only; skip the signal if it errors).
+        if let Ok(sem) = self.supabase.semantic_search(query, fetch, 0.0).await {
+            lists.push(sem);
+        }
+
+        // 3. Recency prior — recent memories are likelier relevant; cheap, always available.
+        lists.push(self.fetch_recent(fetch).await.unwrap_or_default());
+
+        let fused = fusion::fuse(&lists, w);
+        Ok(fusion::mmr_rerank(fused, w.mmr_lambda, limit))
     }
 }
 

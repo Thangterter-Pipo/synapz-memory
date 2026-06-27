@@ -18,13 +18,16 @@ offline by falling back to a ranked local scan.
 
 - **Crash-safe by construction** — `fsync`'d write-ahead queue; cloud push is best-effort
   and retried. No other open memory engine guarantees this.
+- **Hybrid recall** — keyword + semantic + recency fused with Reciprocal Rank Fusion, then
+  MMR-reranked for diversity. Any retriever can fail and the rest still rank. Embedding-free
+  tag-linking for associative jumps.
 - **Native Rust** — single dependency-light crate, no Python/Node runtime, no GC pauses.
 - **Offline-first reads** — ranked keyword recall (token-overlap + recency) straight from
   the local queue when the backend is unreachable.
 - **Idempotent writes** — identical pending entries are deduped before they hit disk.
 - **Batched flush** — the queue drains to Supabase in one request, not N.
-- **Configurable embeddings** — `EMBEDDING_DIM` / `EMBEDDING_MODEL` match your pgvector
-  column to any OpenAI-compatible endpoint.
+- **Configurable** — embeddings (`EMBEDDING_DIM`/`EMBEDDING_MODEL`) and fusion weights
+  (`SYNAPZ_RRF_K`/`SYNAPZ_W_IMPORTANCE`/`SYNAPZ_MMR_LAMBDA`) tune without code changes.
 
 ## Architecture
 
@@ -208,6 +211,15 @@ async fn main() -> anyhow::Result<()> {
     // Semantic recall via pgvector (falls back to keyword recall on error).
     let similar = brain.semantic_search("trade-off decisions", 5, 0.7).await?;
     println!("{} semantically similar memories", similar.len());
+
+    // Hybrid recall: keyword + semantic + recency, RRF-fused and MMR-diversified.
+    // The recommended default — robust even if one retriever is down.
+    let best = brain.hybrid_recall("why did we pick X", 5).await?;
+    for m in &best { println!("→ {}", m.content); }
+
+    // Embedding-free associative jump: memories sharing a category.
+    let related = brain.recall_linked("decision", 5).await?;
+    println!("{} linked decisions", related.len());
     Ok(())
 }
 ```
@@ -215,7 +227,8 @@ async fn main() -> anyhow::Result<()> {
 ### Two entry points
 
 - **`MemoryBrain`** — high-level: combines `SupabaseMemory` + write-ahead `MemoryQueue`.
-  Use `save` / `save_as` / `recall` / `semantic_search` / `fetch_recent` / `recall_by_agent` / `recall_team` / `stats`.
+  Use `save` / `save_as` / `hybrid_recall` / `recall` / `semantic_search` / `recall_linked` /
+  `fetch_recent` / `recall_by_agent` / `recall_team` / `stats`.
 - **`SupabaseMemory`** — direct cloud client (`from_config`, `remember`, `remember_as`, `remember_many`,
   `recall`, `fetch_recent`, `fetch_active_goals`, ...). No local durability.
 
@@ -241,7 +254,8 @@ Different tools, different bets. synapz-memory is the only one whose core promis
 | Crash-safe writes (`fsync` WAL) | **✅ core guarantee** | — | — | — |
 | Offline reads | ✅ ranked local scan | partial | ✅ fully | local mode |
 | Cloud backend | Supabase + pgvector | pluggable | none (graph file) | Cloudflare + PG |
-| Semantic search | ✅ pgvector RPC | ✅ hybrid+entity | spreading activation | ✅ graph |
+| Recall | **hybrid RRF + MMR** (keyword+semantic+recency) | hybrid+entity | spreading activation | graph |
+| Fault-tolerant recall | **✅ retrievers degrade independently** | — | — | — |
 | Footprint | **1 small crate** | platform | 63 tools + UI | engine + app |
 | Best when | you can't afford to lose a write | rich extraction/entity graph | offline, no embedding bill | scale + app/UX |
 

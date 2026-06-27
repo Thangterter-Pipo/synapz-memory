@@ -249,6 +249,30 @@ impl SupabaseMemory {
         Ok(memories)
     }
 
+    /// Fetch recent memories in a given `category` — the embedding-free "link" primitive.
+    /// Memories sharing a category are treated as related (e.g. all `decision`s, all
+    /// `incident`s), so this is a cheap associative jump without an LLM or entity graph.
+    pub async fn recall_by_category(&self, category: &str, limit: usize) -> Result<Vec<Memory>> {
+        let req = self
+            .client
+            .get(format!("{}/rest/v1/memories", self.url))
+            .query(&[
+                ("select", "*"),
+                ("category", &format!("eq.{category}")),
+                ("order", "created_at.desc"),
+                ("limit", &limit.to_string()),
+            ]);
+        let resp = self.auth_headers(req).send().await?;
+
+        if !resp.status().is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Supabase recall_by_category failed: {body}"));
+        }
+
+        let memories: Vec<Memory> = resp.json().await?;
+        Ok(memories)
+    }
+
     /// Fetch high-importance team memories across all agents.
     /// Used for injecting shared context into subagent system prompts.
     pub async fn recall_team(&self, limit: usize) -> Result<Vec<Memory>> {
