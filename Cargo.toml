@@ -1,0 +1,16 @@
+[package]
+name = "synapz-memory"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Crash-safe shared memory (Supabase cloud + local write-ahead queue) for AI agents"
+repository = "https://github.com/Thangterter-Pipo/synapz-memory"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"
