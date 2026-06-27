@@ -33,23 +33,23 @@ offline by falling back to a ranked local scan.
 
 ```mermaid
 graph TB
-    APP["Your AI agent / app"]
+    APP["🤖 Your AI agent / app"]
 
-    subgraph CRATE["synapz-memory"]
-        MB["MemoryBrain (high-level)<br/>save · save_as · flush<br/>recall · semantic_search<br/>hybrid_recall · recall_linked<br/>fetch_recent · recall_team · stats"]
-        FU["fusion<br/>RRF + MMR rerank"]
-        SB["SupabaseMemory (cloud)<br/>remember · remember_many<br/>recall · semantic_search<br/>recall_by_category · stats"]
-        MQ["MemoryQueue (WAL)<br/>enqueue(fsync+dedup)<br/>peek_all · replace_all<br/>search_local(ranked)"]
+    subgraph CRATE["🧠 synapz-memory"]
+        MB["<b>MemoryBrain</b> (high-level)<br/>save · save_as · flush<br/>recall · semantic_search<br/>hybrid_recall · recall_linked<br/>fetch_recent · recall_team · stats"]
+        FU["⚖️ <b>fusion</b><br/>RRF + MMR rerank"]
+        SB["☁️ <b>SupabaseMemory</b> (cloud)<br/>remember · remember_many<br/>recall · semantic_search<br/>recall_by_category · stats"]
+        MQ["📄 <b>MemoryQueue</b> (WAL)<br/>enqueue(fsync+dedup)<br/>peek_all · replace_all<br/>search_local(ranked)"]
         MB -->|cloud push| SB
         MB -->|persist first| MQ
         MB -->|rank| FU
         MQ -.flush retry.-> SB
     end
 
-    CFG["env: SUPABASE_URL / SUPABASE_KEY<br/>EMBEDDING_* · SYNAPZ_*<br/>or JSON config file"]
-    CLOUD["Supabase<br/>memories table + pgvector<br/>match_memories() RPC"]
-    DISK["local disk<br/>memory_queue.jsonl"]
-    EMB["embeddings endpoint<br/>(OpenAI-compatible)"]
+    CFG["⚙️ env / config<br/>SUPABASE_URL · SUPABASE_KEY<br/>EMBEDDING_* · SYNAPZ_*<br/>or JSON config file"]
+    CLOUD["🗄️ Supabase (cloud)<br/>memories table + pgvector<br/>match_memories() RPC"]
+    DISK["📄 local disk<br/>memory_queue.jsonl"]
+    EMB["🔌 embeddings endpoint<br/>(OpenAI-compatible)"]
 
     APP -->|MemoryBrain::new| MB
     APP -.direct cloud.-> SB
@@ -57,7 +57,28 @@ graph TB
     SB <-->|REST| CLOUD
     SB -.embed query.-> EMB
     MQ <--> DISK
+
+    classDef brain fill:#dcfce7,stroke:#16a34a,color:#14532d;
+    classDef fusion fill:#fef9c3,stroke:#ca8a04,color:#713f12;
+    classDef cloud fill:#dbeafe,stroke:#2563eb,color:#1e3a8a;
+    classDef queue fill:#f3e8ff,stroke:#9333ea,color:#581c87;
+    classDef cfg fill:#fef3c7,stroke:#d97706,color:#78350f;
+    classDef db fill:#dcfce7,stroke:#16a34a,color:#14532d;
+    classDef disk fill:#fff7ed,stroke:#ea580c,color:#7c2d12;
+    classDef ext fill:#f5f3ff,stroke:#7c3aed,color:#4c1d95;
+    classDef app fill:#f3e8ff,stroke:#9333ea,color:#581c87;
+    class APP app;
+    class MB brain;
+    class FU fusion;
+    class SB cloud;
+    class MQ queue;
+    class CFG cfg;
+    class CLOUD db;
+    class DISK disk;
+    class EMB ext;
 ```
+
+**Legend:** solid arrow = main flow · dashed blue = optional/direct · dashed purple = retry/async.
 
 **Crash-safe flow:** `save()` writes to the local queue (disk) **first**, then pushes to
 Supabase. If the cloud push fails, the entry stays queued and `flush()` retries later —
