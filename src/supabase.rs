@@ -86,6 +86,17 @@ impl SupabaseMemory {
             .header("Content-Type", "application/json")
     }
 
+    /// Realtime WebSocket base + apikey for `realtime::RealtimeClient`.
+    /// Converts the REST `https://…` URL to `wss://…` (and `http`→`ws`).
+    pub fn realtime_endpoint(&self) -> (String, String) {
+        let base = self
+            .url
+            .trim_end_matches('/')
+            .replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1);
+        (base, self.key.clone())
+    }
+
     /// Insert a memory (legacy — defaults to antigravity agent).
     pub async fn remember(
         &self,
@@ -225,6 +236,24 @@ impl SupabaseMemory {
 
         let memories: Vec<Memory> = resp.json().await?;
         Ok(memories)
+    }
+
+    /// Full-text keyword search via the `search_memories()` RPC (Postgres `tsvector` +
+    /// `ts_rank`) — ranked, stemmed, far better than `ilike`. Falls back to `recall`
+    /// (ilike) if the RPC isn't installed, so it works on a bare schema too.
+    pub async fn recall_text(&self, query: &str, limit: usize) -> Result<Vec<Memory>> {
+        let payload = serde_json::json!({ "query_text": query, "match_count": limit });
+        let req = self
+            .client
+            .post(format!("{}/rest/v1/rpc/search_memories", self.url))
+            .json(&payload);
+        let resp = self.auth_headers(req).send().await?;
+
+        if resp.status().is_success() {
+            return Ok(resp.json().await.unwrap_or_default());
+        }
+        // RPC missing / not yet created → degrade to ilike so callers still get results.
+        self.recall(query, limit).await
     }
 
     /// Fetch recent memories for a specific agent.

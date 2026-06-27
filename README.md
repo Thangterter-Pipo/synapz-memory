@@ -18,16 +18,20 @@ offline by falling back to a ranked local scan.
 
 - **Crash-safe by construction** — `fsync`'d write-ahead queue; cloud push is best-effort
   and retried. No other open memory engine guarantees this.
-- **Hybrid recall** — keyword + semantic + recency fused with Reciprocal Rank Fusion, then
-  MMR-reranked for diversity. Any retriever can fail and the rest still rank. Embedding-free
-  tag-linking for associative jumps.
+- **Real local mirror** — saved memories are kept on disk after the cloud push (flagged
+  `synced`, capacity-bounded), so offline recall searches everything you've ever stored —
+  not an empty outbox.
+- **Realtime team sync** — subscribe to Supabase Realtime and every agent gets new
+  memories pushed over a WebSocket the instant they're saved, no polling.
+- **Hybrid recall** — full-text (`ts_rank`) + semantic + recency fused with Reciprocal Rank
+  Fusion, then MMR-reranked for diversity. Any retriever can fail and the rest still rank.
+  Embedding-free tag-linking for associative jumps.
 - **Native Rust** — single dependency-light crate, no Python/Node runtime, no GC pauses.
-- **Offline-first reads** — ranked keyword recall (token-overlap + recency) straight from
-  the local queue when the backend is unreachable.
-- **Idempotent writes** — identical pending entries are deduped before they hit disk.
+- **Idempotent writes** — identical entries are deduped against the whole mirror before disk.
 - **Batched flush** — the queue drains to Supabase in one request, not N.
-- **Configurable** — embeddings (`EMBEDDING_DIM`/`EMBEDDING_MODEL`) and fusion weights
-  (`SYNAPZ_RRF_K`/`SYNAPZ_W_IMPORTANCE`/`SYNAPZ_MMR_LAMBDA`) tune without code changes.
+- **Configurable** — embeddings (`EMBEDDING_DIM`/`EMBEDDING_MODEL`), fusion weights
+  (`SYNAPZ_RRF_K`/`SYNAPZ_W_IMPORTANCE`/`SYNAPZ_MMR_LAMBDA`), and mirror cap
+  (`SYNAPZ_CACHE_MAX`) all tune without code changes.
 
 ## Architecture
 
@@ -155,6 +159,31 @@ as $$
 $$;
 ```
 
+*(Optional — for stronger keyword recall via `ts_rank` instead of `ilike`)* add a full-text
+index and the `search_memories()` RPC:
+
+```sql
+create index on memories using gin (to_tsvector('english', content));
+
+create or replace function search_memories(query_text text, match_count int)
+returns setof memories
+language sql stable
+as $$
+  select *
+  from memories
+  where to_tsvector('english', content) @@ websearch_to_tsquery('english', query_text)
+  order by ts_rank(to_tsvector('english', content),
+                   websearch_to_tsquery('english', query_text)) desc
+  limit match_count;
+$$;
+```
+
+*(Optional — push new memories to all agents in real time)* enable Realtime on the table:
+
+```sql
+alter publication supabase_realtime add table memories;
+```
+
 #### Step 3 — Configure credentials (pick ONE)
 
 - **Env vars (recommended — keeps secrets out of files):**
@@ -268,6 +297,31 @@ as $$
 $$;
 ```
 
+*(Tùy chọn — keyword recall mạnh hơn bằng `ts_rank` thay `ilike`)* thêm full-text index +
+RPC `search_memories()`:
+
+```sql
+create index on memories using gin (to_tsvector('english', content));
+
+create or replace function search_memories(query_text text, match_count int)
+returns setof memories
+language sql stable
+as $$
+  select *
+  from memories
+  where to_tsvector('english', content) @@ websearch_to_tsquery('english', query_text)
+  order by ts_rank(to_tsvector('english', content),
+                   websearch_to_tsquery('english', query_text)) desc
+  limit match_count;
+$$;
+```
+
+*(Tùy chọn — đẩy memory mới tới mọi agent tức thì)* bật Realtime cho bảng:
+
+```sql
+alter publication supabase_realtime add table memories;
+```
+
 #### Bước 3 — Cấu hình credentials (chọn MỘT)
 
 - **Biến môi trường (khuyến nghị — không lẫn secret vào file):**
@@ -336,6 +390,7 @@ the two Supabase fields. Env always wins over the file.
 | `SYNAPZ_RRF_K` | no | `60` | RRF dampening for `hybrid_recall` |
 | `SYNAPZ_W_IMPORTANCE` | no | `0.15` | Importance boost in fusion score |
 | `SYNAPZ_MMR_LAMBDA` | no | `0.7` | MMR relevance↔diversity tradeoff (clamped 0–1) |
+| `SYNAPZ_CACHE_MAX` | no | `5000` | Max entries kept in the local mirror (synced evicted first) |
 
 JSON config file (only `SUPABASE_*` are read from it):
 
@@ -378,13 +433,30 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
+### Realtime team sync
+
+Push new memories to every agent the instant they're saved (requires `alter publication`
+from setup step 2):
+
+```rust
+use synapz_memory::{SupabaseMemory, realtime::RealtimeClient};
+
+let mem = SupabaseMemory::from_config("data/supabase_config.json")?;
+let mut stream = RealtimeClient::connect(&mem).await?;
+while let Some(memory) = stream.next_insert().await? {
+    println!("new memory from {}: {}", memory.agent, memory.content);
+}
+```
+
 ### Two entry points
 
-- **`MemoryBrain`** — high-level: combines `SupabaseMemory` + write-ahead `MemoryQueue`.
-  Use `save` / `save_as` / `hybrid_recall` / `recall` / `semantic_search` / `recall_linked` /
-  `fetch_recent` / `recall_by_agent` / `recall_team` / `stats`.
-- **`SupabaseMemory`** — direct cloud client (`from_config`, `remember`, `remember_as`, `remember_many`,
-  `recall`, `fetch_recent`, `fetch_active_goals`, ...). No local durability.
+- **`MemoryBrain`** — high-level: combines `SupabaseMemory` + write-ahead `MemoryQueue` /
+  local mirror. Use `save` / `save_as` / `flush` / `hybrid_recall` / `recall` / `recall_text` /
+  `semantic_search` / `recall_linked` / `fetch_recent` / `recall_by_agent` / `recall_team` / `stats`.
+- **`SupabaseMemory`** — direct cloud client (`from_config`, `remember`, `remember_many`,
+  `recall`, `recall_text`, `semantic_search`, `recall_by_category`, `realtime_endpoint`, ...).
+  No local durability.
+- **`realtime::RealtimeClient`** — live WebSocket subscription to new memories.
 
 ## Schema
 
@@ -406,9 +478,10 @@ Different tools, different bets. synapz-memory is the only one whose core promis
 |---|---|---|---|---|
 | Language | **Rust** | Python | Python | TypeScript |
 | Crash-safe writes (`fsync` WAL) | **✅ core guarantee** | — | — | — |
-| Offline reads | ✅ ranked local scan | partial | ✅ fully | local mode |
+| Offline reads | ✅ full local mirror, ranked | partial | ✅ fully | local mode |
+| Realtime push (no polling) | ✅ Supabase WS | — | — | ✅ |
 | Cloud backend | Supabase + pgvector | pluggable | none (graph file) | Cloudflare + PG |
-| Recall | **hybrid RRF + MMR** (keyword+semantic+recency) | hybrid+entity | spreading activation | graph |
+| Recall | **hybrid RRF + MMR** (FTS+semantic+recency) | hybrid+entity | spreading activation | graph |
 | Fault-tolerant recall | **✅ retrievers degrade independently** | — | — | — |
 | Footprint | **1 small crate** | platform | 63 tools + UI | engine + app |
 | Best when | you can't afford to lose a write | rich extraction/entity graph | offline, no embedding bill | scale + app/UX |

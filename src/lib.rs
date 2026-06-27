@@ -4,6 +4,7 @@
 
 mod fusion;
 mod queue;
+pub mod realtime;
 mod supabase;
 
 pub use fusion::FusionWeights;
@@ -94,11 +95,11 @@ impl MemoryBrain {
     /// đẩy cloud — entry nào lỗi được GIỮ LẠI để thử lần sau. Crash giữa chừng cùng lắm
     /// gây trùng (re-push) chứ KHÔNG mất data.
     pub async fn flush(&mut self) -> Result<()> {
-        let entries = self.queue.peek_all()?; // đọc, KHÔNG xoá
+        let entries = self.queue.peek_pending()?; // chỉ entry chưa đẩy cloud
         if entries.is_empty() {
             return Ok(());
         }
-        // Bulk push: 1 REST request thay vì N. Lỗi cả lô → giữ nguyên queue (retry sau).
+        // Bulk push: 1 REST request thay vì N. Lỗi cả lô → giữ pending (retry sau).
         let rows: Vec<(String, String, serde_json::Value)> = entries
             .iter()
             .map(|e| {
@@ -111,12 +112,14 @@ impl MemoryBrain {
 
         match self.supabase.remember_many(&rows).await {
             Ok(_) => {
-                self.queue.replace_all(&[])?; // đẩy thành công → dọn sạch queue
+                // Đẩy thành công → GIỮ LẠI làm mirror offline, chỉ đánh dấu synced.
+                // (Bản cũ xóa sạch → offline recall đọc hộp rỗng = vô dụng.)
+                self.queue.mark_synced()?;
                 Ok(())
             }
             Err(err) => {
                 eprintln!("⚠️ Supabase batch flush failed: {err}, giữ lại write-ahead queue");
-                Ok(()) // không xoá → lần flush sau thử lại
+                Ok(()) // không đánh dấu → lần flush sau thử lại
             }
         }
     }
@@ -205,6 +208,12 @@ impl MemoryBrain {
         self.supabase.recall_by_category(category, limit).await
     }
 
+    /// Full-text keyword recall (`ts_rank`, ranked + stemmed) — stronger than `recall`'s
+    /// ilike. Degrades to ilike if the FTS RPC isn't installed.
+    pub async fn recall_text(&self, query: &str, limit: usize) -> Result<Vec<Memory>> {
+        self.supabase.recall_text(query, limit).await
+    }
+
     /// **Hybrid recall** — the smart-recall path. Runs keyword + semantic + recency
     /// retrieval, fuses them with Reciprocal Rank Fusion (importance-boosted), then
     /// MMR-reranks for diversity so you don't get near-duplicate results.
@@ -222,8 +231,12 @@ impl MemoryBrain {
 
         let mut lists: Vec<Vec<Memory>> = Vec::new();
 
-        // 1. Keyword (cloud, falls back to ranked local queue on error).
-        lists.push(self.recall(query, fetch).await.unwrap_or_default());
+        // 1. Keyword via full-text search (ts_rank); falls back to ilike, then to the
+        //    ranked local mirror if the cloud is unreachable.
+        match self.supabase.recall_text(query, fetch).await {
+            Ok(v) => lists.push(v),
+            Err(_) => lists.push(self.recall(query, fetch).await.unwrap_or_default()),
+        }
 
         // 2. Semantic (cloud-only; skip the signal if it errors).
         if let Ok(sem) = self.supabase.semantic_search(query, fetch, 0.0).await {
