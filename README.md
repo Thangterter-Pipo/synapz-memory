@@ -39,6 +39,105 @@ Supabase. If the cloud push fails, the entry stays queued and `flush()` retries 
 a crash mid-operation never loses data. `recall()` falls back to the local queue when the
 cloud is unreachable, so reads keep working offline.
 
+## Setup / Cài đặt
+
+<details open>
+<summary><b>🇬🇧 English</b></summary>
+
+**Prerequisites:** Rust 2024 (toolchain ≥ 1.85), a Supabase project, and `git` (the crate
+is consumed as a git dependency).
+
+1. **Create the Supabase table.** Run this in the Supabase SQL editor:
+   ```sql
+   create extension if not exists vector;
+
+   create table memories (
+     id          bigint generated always as identity primary key,
+     content     text not null,
+     role        text not null default 'user',
+     agent       text default 'antigravity',
+     session_id  text,
+     category    text default 'general',
+     importance  smallint default 3,
+     confidence  smallint default 3,
+     metadata    jsonb default '{}'::jsonb,
+     embedding   vector(1536),
+     created_at  timestamptz default now()
+   );
+   ```
+   (Optional) add the `match_memories()` RPC for pgvector semantic search.
+
+2. **Add the dependency** to your `Cargo.toml` (see [Install](#install) below).
+
+3. **Provide credentials** — pick ONE:
+   - **Env vars (recommended, keeps secrets out of files):**
+     ```bash
+     export SUPABASE_URL="https://xxx.supabase.co"
+     export SUPABASE_KEY="your-service-role-or-anon-key"
+     ```
+   - **JSON file** at any path you pass to `from_config`:
+     ```json
+     { "supabase_url": "https://xxx.supabase.co", "supabase_key": "..." }
+     ```
+
+4. **Build & test:**
+   ```bash
+   cargo build
+   cargo test   # integration test self-skips if no creds — stays green
+   ```
+
+</details>
+
+<details>
+<summary><b>🇻🇳 Tiếng Việt</b></summary>
+
+**Yêu cầu:** Rust 2024 (toolchain ≥ 1.85), một project Supabase, và `git` (crate dùng
+dưới dạng git dependency).
+
+1. **Tạo bảng Supabase.** Chạy SQL sau trong Supabase SQL editor:
+   ```sql
+   create extension if not exists vector;
+
+   create table memories (
+     id          bigint generated always as identity primary key,
+     content     text not null,
+     role        text not null default 'user',
+     agent       text default 'antigravity',
+     session_id  text,
+     category    text default 'general',
+     importance  smallint default 3,
+     confidence  smallint default 3,
+     metadata    jsonb default '{}'::jsonb,
+     embedding   vector(1536),
+     created_at  timestamptz default now()
+   );
+   ```
+   (Tùy chọn) thêm RPC `match_memories()` để semantic search bằng pgvector.
+
+2. **Thêm dependency** vào `Cargo.toml` của bạn (xem mục [Install](#install) bên dưới).
+
+3. **Cấp credentials** — chọn MỘT cách:
+   - **Biến môi trường (khuyến nghị, không để lộ secret trong file):**
+     ```bash
+     export SUPABASE_URL="https://xxx.supabase.co"
+     export SUPABASE_KEY="service-role-hoặc-anon-key"
+     ```
+   - **File JSON** đặt ở đường dẫn bất kỳ rồi truyền vào `from_config`:
+     ```json
+     { "supabase_url": "https://xxx.supabase.co", "supabase_key": "..." }
+     ```
+
+4. **Build & test:**
+   ```bash
+   cargo build
+   cargo test   # test tích hợp tự bỏ qua nếu thiếu creds — vẫn xanh
+   ```
+
+> ⚠️ Env var được ưu tiên hơn file. Nếu cả hai đều có, env thắng. Đừng commit key
+> vào git — thêm file config vào `.gitignore`.
+
+</details>
+
 ## Install
 
 ```toml
@@ -48,14 +147,8 @@ synapz-memory = { git = "https://github.com/Thangterter-Pipo/synapz-memory.git",
 
 ## Config
 
-Credentials are resolved **env-first**, JSON file as fallback:
-
-1. `SUPABASE_URL` + `SUPABASE_KEY` environment variables (preferred — keeps secrets out of files).
-2. A JSON config file at the path you pass to `from_config`:
-
-```json
-{ "supabase_url": "https://xxx.supabase.co", "supabase_key": "..." }
-```
+Credentials resolve **env-first** (`SUPABASE_URL` + `SUPABASE_KEY`), with the JSON file
+passed to `from_config` as fallback. See [Setup](#setup--cài-đặt) for the full steps.
 
 ## Usage
 
