@@ -8,6 +8,37 @@ memory pool, but usable by any single agent.
 > Extracted from [SynapzCore](https://github.com/Thangterter-Pipo/SynapzCore) — the brain
 > of the Antigravity AI coding assistant.
 
+## Architecture
+
+```mermaid
+graph TB
+    APP["Your AI agent / app"]
+
+    subgraph CRATE["synapz-memory"]
+        MB["MemoryBrain<br/>save · save_as · recall<br/>fetch_recent · recall_team"]
+        SB["SupabaseMemory<br/>from_config · remember<br/>remember_as · recall"]
+        MQ["MemoryQueue<br/>write-ahead JSONL<br/>enqueue · peek_all · replace_all"]
+        MB -->|cloud push| SB
+        MB -->|persist first| MQ
+        MQ -.flush retry.-> SB
+    end
+
+    CFG["env: SUPABASE_URL / SUPABASE_KEY<br/>or JSON config file"]
+    CLOUD["Supabase<br/>memories table + pgvector<br/>match_memories() RPC"]
+    DISK["local disk<br/>memory_queue.jsonl"]
+
+    APP -->|MemoryBrain::new| MB
+    APP -.direct cloud.-> SB
+    CFG -->|from_config| SB
+    SB <-->|REST| CLOUD
+    MQ <--> DISK
+```
+
+**Crash-safe flow:** `save()` writes to the local queue (disk) **first**, then pushes to
+Supabase. If the cloud push fails, the entry stays queued and `flush()` retries later —
+a crash mid-operation never loses data. `recall()` falls back to the local queue when the
+cloud is unreachable, so reads keep working offline.
+
 ## Install
 
 ```toml
