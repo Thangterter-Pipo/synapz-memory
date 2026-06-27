@@ -36,22 +36,26 @@ graph TB
     APP["Your AI agent / app"]
 
     subgraph CRATE["synapz-memory"]
-        MB["MemoryBrain<br/>save · save_as · recall<br/>fetch_recent · recall_team"]
-        SB["SupabaseMemory<br/>from_config · remember<br/>remember_as · recall"]
-        MQ["MemoryQueue<br/>write-ahead JSONL<br/>enqueue · peek_all · replace_all"]
+        MB["MemoryBrain (high-level)<br/>save · save_as · flush<br/>recall · semantic_search<br/>hybrid_recall · recall_linked<br/>fetch_recent · recall_team · stats"]
+        FU["fusion<br/>RRF + MMR rerank"]
+        SB["SupabaseMemory (cloud)<br/>remember · remember_many<br/>recall · semantic_search<br/>recall_by_category · stats"]
+        MQ["MemoryQueue (WAL)<br/>enqueue(fsync+dedup)<br/>peek_all · replace_all<br/>search_local(ranked)"]
         MB -->|cloud push| SB
         MB -->|persist first| MQ
+        MB -->|rank| FU
         MQ -.flush retry.-> SB
     end
 
-    CFG["env: SUPABASE_URL / SUPABASE_KEY<br/>or JSON config file"]
+    CFG["env: SUPABASE_URL / SUPABASE_KEY<br/>EMBEDDING_* · SYNAPZ_*<br/>or JSON config file"]
     CLOUD["Supabase<br/>memories table + pgvector<br/>match_memories() RPC"]
     DISK["local disk<br/>memory_queue.jsonl"]
+    EMB["embeddings endpoint<br/>(OpenAI-compatible)"]
 
     APP -->|MemoryBrain::new| MB
     APP -.direct cloud.-> SB
     CFG -->|from_config| SB
     SB <-->|REST| CLOUD
+    SB -.embed query.-> EMB
     MQ <--> DISK
 ```
 
@@ -65,115 +69,226 @@ cloud is unreachable, so reads keep working offline.
 <details open>
 <summary><b>🇬🇧 English</b></summary>
 
-**Prerequisites:** Rust 2024 (toolchain ≥ 1.85), a Supabase project, and `git` (the crate
-is consumed as a git dependency).
+**Prerequisites:** Rust 2024 (toolchain ≥ 1.85), a [Supabase](https://supabase.com) project
+(free tier is enough), and `git` (the crate is consumed as a git dependency).
 
-1. **Create the Supabase table.** Run this in the Supabase SQL editor:
-   ```sql
-   create extension if not exists vector;
+#### Step 1 — Get your Supabase credentials
 
-   create table memories (
-     id          bigint generated always as identity primary key,
-     content     text not null,
-     role        text not null default 'user',
-     agent       text default 'antigravity',
-     session_id  text,
-     category    text default 'general',
-     importance  smallint default 3,
-     confidence  smallint default 3,
-     metadata    jsonb default '{}'::jsonb,
-     embedding   vector(1536),
-     created_at  timestamptz default now()
-   );
-   ```
-   (Optional) add the `match_memories()` RPC for pgvector semantic search.
+1. Open your project at [app.supabase.com](https://app.supabase.com).
+2. Go to **Project Settings → API**.
+3. Copy two values:
+   - **Project URL** → this is your `SUPABASE_URL` (e.g. `https://abcd1234.supabase.co`).
+   - **API key** → `service_role` for full server-side access, or `anon` if your Row-Level
+     Security policies allow it. This is your `SUPABASE_KEY`.
 
-2. **Add the dependency** to your `Cargo.toml` (see [Install](#install) below).
+> ⚠️ The `service_role` key bypasses RLS — keep it server-side only, never ship it to a client.
 
-3. **Provide credentials** — pick ONE:
-   - **Env vars (recommended, keeps secrets out of files):**
-     ```bash
-     export SUPABASE_URL="https://xxx.supabase.co"
-     export SUPABASE_KEY="your-service-role-or-anon-key"
-     ```
-   - **JSON file** at any path you pass to `from_config`:
-     ```json
-     { "supabase_url": "https://xxx.supabase.co", "supabase_key": "..." }
-     ```
+#### Step 2 — Create the table (and optional semantic search)
 
-   *(Optional)* for semantic search, point at an OpenAI-compatible embeddings endpoint and
-   match the dim to your `vector(N)` column:
-   ```bash
-   export EMBEDDING_DIM=1536                      # must equal your memories.embedding column
-   export EMBEDDING_MODEL="text-embedding-3-small"
-   export EMBEDDING_API_URL="http://localhost:20128"
-   ```
+Open **SQL Editor** in Supabase and run:
 
-4. **Build & test:**
-   ```bash
-   cargo build
-   cargo test                               # integration test self-skips if no creds
-   cargo run --release --example bench      # local hot-path micro-benchmark
-   ```
+```sql
+-- Core table
+create extension if not exists vector;
+
+create table memories (
+  id          bigint generated always as identity primary key,
+  content     text not null,
+  role        text not null default 'user',
+  agent       text default 'antigravity',
+  session_id  text,
+  category    text default 'general',
+  importance  smallint default 3,
+  confidence  smallint default 3,
+  metadata    jsonb default '{}'::jsonb,
+  embedding   vector(1536),               -- must match EMBEDDING_DIM
+  created_at  timestamptz default now()
+);
+
+-- Helpful indexes
+create index on memories (created_at desc);
+create index on memories (category);
+create index on memories (agent);
+```
+
+*(Optional — only if you want `semantic_search`/`hybrid_recall` to use vectors)* add the
+pgvector similarity RPC and an ANN index:
+
+```sql
+create index on memories using ivfflat (embedding vector_cosine_ops) with (lists = 100);
+
+create or replace function match_memories(
+  query_embedding vector(1536),
+  match_threshold float,
+  match_count int
+)
+returns setof memories
+language sql stable
+as $$
+  select *
+  from memories
+  where embedding is not null
+    and 1 - (embedding <=> query_embedding) > match_threshold
+  order by embedding <=> query_embedding
+  limit match_count;
+$$;
+```
+
+#### Step 3 — Configure credentials (pick ONE)
+
+- **Env vars (recommended — keeps secrets out of files):**
+  ```bash
+  export SUPABASE_URL="https://abcd1234.supabase.co"
+  export SUPABASE_KEY="your-service-role-or-anon-key"
+  ```
+- **JSON file** at any path you pass to `from_config`:
+  ```json
+  { "supabase_url": "https://abcd1234.supabase.co", "supabase_key": "..." }
+  ```
+  Env vars win if both are set. Add the JSON file to `.gitignore`.
+
+#### Step 4 — (Optional) configure embeddings + recall tuning
+
+Only needed for semantic/hybrid recall. Point at any OpenAI-compatible embeddings endpoint
+and **match the dim to your `vector(N)` column**:
+
+```bash
+export EMBEDDING_DIM=1536                       # MUST equal memories.embedding dim
+export EMBEDDING_MODEL="text-embedding-3-small"
+export EMBEDDING_API_URL="http://localhost:20128"   # or https://api.openai.com
+export NINEROUTER_KEY="sk-..."                  # bearer token for the embeddings endpoint
+```
+
+Hybrid-recall ranking is tunable without code changes:
+
+```bash
+export SYNAPZ_RRF_K=60            # RRF dampening (larger = flatter rank weighting)
+export SYNAPZ_W_IMPORTANCE=0.15   # how much the importance field boosts score
+export SYNAPZ_MMR_LAMBDA=0.7      # 1.0 = pure relevance, 0.0 = pure diversity
+```
+
+#### Step 5 — Add the dependency & verify
+
+Add to your `Cargo.toml` (see [Install](#install)), then:
+
+```bash
+cargo build
+cargo test                               # integration test self-skips if no creds
+cargo run --release --example bench      # local hot-path micro-benchmark
+```
 
 </details>
 
 <details>
 <summary><b>🇻🇳 Tiếng Việt</b></summary>
 
-**Yêu cầu:** Rust 2024 (toolchain ≥ 1.85), một project Supabase, và `git` (crate dùng
-dưới dạng git dependency).
+**Yêu cầu:** Rust 2024 (toolchain ≥ 1.85), một project [Supabase](https://supabase.com)
+(bản free là đủ), và `git` (crate dùng dưới dạng git dependency).
 
-1. **Tạo bảng Supabase.** Chạy SQL sau trong Supabase SQL editor:
-   ```sql
-   create extension if not exists vector;
+#### Bước 1 — Lấy credentials Supabase
 
-   create table memories (
-     id          bigint generated always as identity primary key,
-     content     text not null,
-     role        text not null default 'user',
-     agent       text default 'antigravity',
-     session_id  text,
-     category    text default 'general',
-     importance  smallint default 3,
-     confidence  smallint default 3,
-     metadata    jsonb default '{}'::jsonb,
-     embedding   vector(1536),
-     created_at  timestamptz default now()
-   );
-   ```
-   (Tùy chọn) thêm RPC `match_memories()` để semantic search bằng pgvector.
+1. Mở project tại [app.supabase.com](https://app.supabase.com).
+2. Vào **Project Settings → API**.
+3. Copy 2 giá trị:
+   - **Project URL** → chính là `SUPABASE_URL` (vd `https://abcd1234.supabase.co`).
+   - **API key** → dùng `service_role` để toàn quyền phía server, hoặc `anon` nếu policy
+     Row-Level Security của bạn cho phép. Đây là `SUPABASE_KEY`.
 
-2. **Thêm dependency** vào `Cargo.toml` của bạn (xem mục [Install](#install) bên dưới).
+> ⚠️ Key `service_role` bỏ qua RLS — chỉ giữ phía server, KHÔNG nhúng vào client.
 
-3. **Cấp credentials** — chọn MỘT cách:
-   - **Biến môi trường (khuyến nghị, không để lộ secret trong file):**
-     ```bash
-     export SUPABASE_URL="https://xxx.supabase.co"
-     export SUPABASE_KEY="service-role-hoặc-anon-key"
-     ```
-   - **File JSON** đặt ở đường dẫn bất kỳ rồi truyền vào `from_config`:
-     ```json
-     { "supabase_url": "https://xxx.supabase.co", "supabase_key": "..." }
-     ```
+#### Bước 2 — Tạo bảng (và semantic search tùy chọn)
 
-   *(Tùy chọn)* để semantic search, trỏ tới endpoint embeddings OpenAI-compatible và
-   đặt dim **khớp** cột `vector(N)`:
-   ```bash
-   export EMBEDDING_DIM=1536                      # phải bằng cột memories.embedding
-   export EMBEDDING_MODEL="text-embedding-3-small"
-   export EMBEDDING_API_URL="http://localhost:20128"
-   ```
+Mở **SQL Editor** trong Supabase và chạy:
 
-4. **Build & test:**
-   ```bash
-   cargo build
-   cargo test                               # test tích hợp tự bỏ qua nếu thiếu creds
-   cargo run --release --example bench      # micro-benchmark hot-path local
-   ```
+```sql
+-- Bảng lõi
+create extension if not exists vector;
 
-> ⚠️ Env var được ưu tiên hơn file. Nếu cả hai đều có, env thắng. Đừng commit key
-> vào git — thêm file config vào `.gitignore`.
+create table memories (
+  id          bigint generated always as identity primary key,
+  content     text not null,
+  role        text not null default 'user',
+  agent       text default 'antigravity',
+  session_id  text,
+  category    text default 'general',
+  importance  smallint default 3,
+  confidence  smallint default 3,
+  metadata    jsonb default '{}'::jsonb,
+  embedding   vector(1536),               -- phải khớp EMBEDDING_DIM
+  created_at  timestamptz default now()
+);
+
+-- Index hữu ích
+create index on memories (created_at desc);
+create index on memories (category);
+create index on memories (agent);
+```
+
+*(Tùy chọn — chỉ khi muốn `semantic_search`/`hybrid_recall` dùng vector)* thêm RPC
+similarity của pgvector + ANN index:
+
+```sql
+create index on memories using ivfflat (embedding vector_cosine_ops) with (lists = 100);
+
+create or replace function match_memories(
+  query_embedding vector(1536),
+  match_threshold float,
+  match_count int
+)
+returns setof memories
+language sql stable
+as $$
+  select *
+  from memories
+  where embedding is not null
+    and 1 - (embedding <=> query_embedding) > match_threshold
+  order by embedding <=> query_embedding
+  limit match_count;
+$$;
+```
+
+#### Bước 3 — Cấu hình credentials (chọn MỘT)
+
+- **Biến môi trường (khuyến nghị — không lẫn secret vào file):**
+  ```bash
+  export SUPABASE_URL="https://abcd1234.supabase.co"
+  export SUPABASE_KEY="service-role-hoặc-anon-key"
+  ```
+- **File JSON** đặt ở đường dẫn bất kỳ rồi truyền vào `from_config`:
+  ```json
+  { "supabase_url": "https://abcd1234.supabase.co", "supabase_key": "..." }
+  ```
+  Env var thắng nếu cả hai cùng có. Thêm file JSON vào `.gitignore`.
+
+#### Bước 4 — (Tùy chọn) cấu hình embeddings + tinh chỉnh recall
+
+Chỉ cần cho semantic/hybrid recall. Trỏ tới endpoint embeddings OpenAI-compatible bất kỳ
+và **đặt dim KHỚP cột `vector(N)`**:
+
+```bash
+export EMBEDDING_DIM=1536                       # PHẢI bằng dim cột memories.embedding
+export EMBEDDING_MODEL="text-embedding-3-small"
+export EMBEDDING_API_URL="http://localhost:20128"   # hoặc https://api.openai.com
+export NINEROUTER_KEY="sk-..."                  # bearer token cho endpoint embeddings
+```
+
+Xếp hạng hybrid-recall tinh chỉnh được không cần sửa code:
+
+```bash
+export SYNAPZ_RRF_K=60            # giảm chấn RRF (lớn = trọng số rank phẳng hơn)
+export SYNAPZ_W_IMPORTANCE=0.15   # mức importance boost điểm
+export SYNAPZ_MMR_LAMBDA=0.7      # 1.0 = thuần relevance, 0.0 = thuần đa dạng
+```
+
+#### Bước 5 — Thêm dependency & kiểm tra
+
+Thêm vào `Cargo.toml` (xem [Install](#install)), rồi:
+
+```bash
+cargo build
+cargo test                               # test tích hợp tự bỏ qua nếu thiếu creds
+cargo run --release --example bench      # micro-benchmark hot-path local
+```
 
 </details>
 
@@ -184,10 +299,28 @@ dưới dạng git dependency).
 synapz-memory = { git = "https://github.com/Thangterter-Pipo/synapz-memory.git", branch = "main" }
 ```
 
-## Config
+## Configuration reference
 
-Credentials resolve **env-first** (`SUPABASE_URL` + `SUPABASE_KEY`), with the JSON file
-passed to `from_config` as fallback. See [Setup](#setup--cài-đặt) for the full steps.
+All configuration is via environment variables (preferred) or the JSON config file for
+the two Supabase fields. Env always wins over the file.
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `SUPABASE_URL` | ✅ (or file) | — | Supabase project URL |
+| `SUPABASE_KEY` | ✅ (or file) | — | `service_role` or `anon` API key |
+| `EMBEDDING_DIM` | for semantic | `1536` | Embedding size — **must equal** `memories.embedding` |
+| `EMBEDDING_MODEL` | for semantic | `text-embedding-3-small` | Model name sent to the endpoint |
+| `EMBEDDING_API_URL` | for semantic | `http://localhost:20128` | OpenAI-compatible `/v1/embeddings` host |
+| `NINEROUTER_KEY` | if endpoint needs auth | — | Bearer token for the embeddings endpoint |
+| `SYNAPZ_RRF_K` | no | `60` | RRF dampening for `hybrid_recall` |
+| `SYNAPZ_W_IMPORTANCE` | no | `0.15` | Importance boost in fusion score |
+| `SYNAPZ_MMR_LAMBDA` | no | `0.7` | MMR relevance↔diversity tradeoff (clamped 0–1) |
+
+JSON config file (only `SUPABASE_*` are read from it):
+
+```json
+{ "supabase_url": "https://abcd1234.supabase.co", "supabase_key": "..." }
+```
 
 ## Usage
 
