@@ -59,11 +59,13 @@ impl MemoryBrain {
 
     /// Write-ahead save — ghi NGAY xuống đĩa (crash-safe) RỒI mới đẩy cloud.
     /// Bản cũ đệm RAM tới 5 item mới flush → crash giữa chừng = mất trắng (vi phạm
-    /// nguyên tắc "crash = mất trắng"). Giờ mọi save() persist tức thì vào
+    /// nguyên tắc "crash = mất trắng"). Giờ mọi save() persist tức thì (fsync) vào
     /// memory_queue.jsonl; flush() best-effort đẩy lên Supabase.
-    pub async fn save(&mut self, content: &str, role: &str, context: Option<&str>) -> Result<()> {
-        self.queue.enqueue(content, role, context)?; // 1) bền vững trước
-        self.flush().await // 2) cố đẩy cloud ngay (lỗi → vẫn còn trong queue)
+    /// Trả về `false` nếu entry trùng (đã có trong queue) nên bị bỏ qua.
+    pub async fn save(&mut self, content: &str, role: &str, context: Option<&str>) -> Result<bool> {
+        let inserted = self.queue.enqueue(content, role, context)?; // 1) bền vững trước (fsync + dedup)
+        self.flush().await?; // 2) cố đẩy cloud ngay (lỗi → vẫn còn trong queue)
+        Ok(inserted)
     }
 
     /// Save with full agent metadata — used by subagent auto-save.
@@ -94,18 +96,27 @@ impl MemoryBrain {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut failed = Vec::new();
-        for e in entries {
-            let metadata = serde_json::json!({
-                "context": e.context.clone().unwrap_or_else(|| "general".to_string())
-            });
-            if let Err(err) = self.supabase.remember(&e.text, &e.speaker, &metadata).await {
-                eprintln!("⚠️ Supabase save failed: {err}, giữ lại trong write-ahead queue");
-                failed.push(e);
+        // Bulk push: 1 REST request thay vì N. Lỗi cả lô → giữ nguyên queue (retry sau).
+        let rows: Vec<(String, String, serde_json::Value)> = entries
+            .iter()
+            .map(|e| {
+                let metadata = serde_json::json!({
+                    "context": e.context.clone().unwrap_or_else(|| "general".to_string())
+                });
+                (e.text.clone(), e.speaker.clone(), metadata)
+            })
+            .collect();
+
+        match self.supabase.remember_many(&rows).await {
+            Ok(_) => {
+                self.queue.replace_all(&[])?; // đẩy thành công → dọn sạch queue
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("⚠️ Supabase batch flush failed: {err}, giữ lại write-ahead queue");
+                Ok(()) // không xoá → lần flush sau thử lại
             }
         }
-        self.queue.replace_all(&failed)?; // chỉ còn lại entry đẩy lỗi
-        Ok(())
     }
 
     /// Search memories by keyword. Falls back to the local write-ahead queue when the
@@ -160,6 +171,29 @@ impl MemoryBrain {
     /// Fetch team memories — high importance, recent, across all agents.
     pub async fn recall_team(&self, limit: usize) -> Result<Vec<Memory>> {
         self.supabase.recall_team(limit).await
+    }
+
+    /// Semantic (pgvector) search via `match_memories()` RPC. Cloud-only — no local
+    /// fallback (embeddings need the backend); falls back to keyword `recall` on error
+    /// so callers always get *something* relevant offline.
+    pub async fn semantic_search(
+        &self,
+        query: &str,
+        limit: usize,
+        threshold: f64,
+    ) -> Result<Vec<Memory>> {
+        match self.supabase.semantic_search(query, limit, threshold).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                eprintln!("⚠️ semantic_search failed ({e}); falling back to keyword recall");
+                self.recall(query, limit).await
+            }
+        }
+    }
+
+    /// Aggregate stats (counts by category/agent, importance distribution).
+    pub async fn stats(&self) -> Result<serde_json::Value> {
+        self.supabase.stats().await
     }
 }
 

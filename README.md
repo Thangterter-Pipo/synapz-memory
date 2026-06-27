@@ -8,6 +8,24 @@ memory pool, but usable by any single agent.
 > Extracted from [SynapzCore](https://github.com/Thangterter-Pipo/SynapzCore) — the brain
 > of the Antigravity AI coding assistant.
 
+## Why synapz-memory
+
+Most memory engines optimize for recall quality and treat durability as the database's
+problem. synapz-memory makes the opposite bet: **a save you might lose is worse than a
+slightly slower save.** Every write is `fsync`'d to a local write-ahead log before the
+cloud push, so a power loss or process kill never drops a memory — and reads keep working
+offline by falling back to a ranked local scan.
+
+- **Crash-safe by construction** — `fsync`'d write-ahead queue; cloud push is best-effort
+  and retried. No other open memory engine guarantees this.
+- **Native Rust** — single dependency-light crate, no Python/Node runtime, no GC pauses.
+- **Offline-first reads** — ranked keyword recall (token-overlap + recency) straight from
+  the local queue when the backend is unreachable.
+- **Idempotent writes** — identical pending entries are deduped before they hit disk.
+- **Batched flush** — the queue drains to Supabase in one request, not N.
+- **Configurable embeddings** — `EMBEDDING_DIM` / `EMBEDDING_MODEL` match your pgvector
+  column to any OpenAI-compatible endpoint.
+
 ## Architecture
 
 ```mermaid
@@ -80,10 +98,19 @@ is consumed as a git dependency).
      { "supabase_url": "https://xxx.supabase.co", "supabase_key": "..." }
      ```
 
+   *(Optional)* for semantic search, point at an OpenAI-compatible embeddings endpoint and
+   match the dim to your `vector(N)` column:
+   ```bash
+   export EMBEDDING_DIM=1536                      # must equal your memories.embedding column
+   export EMBEDDING_MODEL="text-embedding-3-small"
+   export EMBEDDING_API_URL="http://localhost:20128"
+   ```
+
 4. **Build & test:**
    ```bash
    cargo build
-   cargo test   # integration test self-skips if no creds — stays green
+   cargo test                               # integration test self-skips if no creds
+   cargo run --release --example bench      # local hot-path micro-benchmark
    ```
 
 </details>
@@ -127,10 +154,19 @@ dưới dạng git dependency).
      { "supabase_url": "https://xxx.supabase.co", "supabase_key": "..." }
      ```
 
+   *(Tùy chọn)* để semantic search, trỏ tới endpoint embeddings OpenAI-compatible và
+   đặt dim **khớp** cột `vector(N)`:
+   ```bash
+   export EMBEDDING_DIM=1536                      # phải bằng cột memories.embedding
+   export EMBEDDING_MODEL="text-embedding-3-small"
+   export EMBEDDING_API_URL="http://localhost:20128"
+   ```
+
 4. **Build & test:**
    ```bash
    cargo build
-   cargo test   # test tích hợp tự bỏ qua nếu thiếu creds — vẫn xanh
+   cargo test                               # test tích hợp tự bỏ qua nếu thiếu creds
+   cargo run --release --example bench      # micro-benchmark hot-path local
    ```
 
 > ⚠️ Env var được ưu tiên hơn file. Nếu cả hai đều có, env thắng. Đừng commit key
@@ -160,12 +196,18 @@ async fn main() -> anyhow::Result<()> {
     // Path is only read if env vars are absent.
     let mut brain = MemoryBrain::new("data/supabase_config.json")?;
 
-    // Write-ahead save: persists to local queue, then pushes to cloud.
-    brain.save("Chose X over Y because Z", "antigravity", Some("decision")).await?;
+    // Write-ahead save: fsync'd to local queue, then pushed to cloud.
+    // Returns false if an identical entry was already pending (deduped).
+    let saved = brain.save("Chose X over Y because Z", "antigravity", Some("decision")).await?;
+    println!("stored new memory: {saved}");
 
-    // Semantic recall (falls back to local queue if cloud is unreachable).
+    // Keyword recall (falls back to ranked local queue if cloud is unreachable).
     let hits = brain.recall("why X", 5).await?;
     for m in hits { println!("[{}] {}", m.category, m.content); }
+
+    // Semantic recall via pgvector (falls back to keyword recall on error).
+    let similar = brain.semantic_search("trade-off decisions", 5, 0.7).await?;
+    println!("{} semantically similar memories", similar.len());
     Ok(())
 }
 ```
@@ -173,8 +215,8 @@ async fn main() -> anyhow::Result<()> {
 ### Two entry points
 
 - **`MemoryBrain`** — high-level: combines `SupabaseMemory` + write-ahead `MemoryQueue`.
-  Use `save` / `save_as` / `recall` / `fetch_recent` / `recall_by_agent` / `recall_team`.
-- **`SupabaseMemory`** — direct cloud client (`from_config`, `remember`, `remember_as`,
+  Use `save` / `save_as` / `recall` / `semantic_search` / `fetch_recent` / `recall_by_agent` / `recall_team` / `stats`.
+- **`SupabaseMemory`** — direct cloud client (`from_config`, `remember`, `remember_as`, `remember_many`,
   `recall`, `fetch_recent`, `fetch_active_goals`, ...). No local durability.
 
 ## Schema
@@ -187,6 +229,41 @@ id | content | role | agent | session_id | category | importance | confidence | 
 
 Semantic search uses the `match_memories()` pgvector RPC. `importance`/`confidence` are
 `i16` (default 3); `category` defaults to `general`.
+
+## How it compares
+
+Different tools, different bets. synapz-memory is the only one whose core promise is
+*durability*, and the only native-Rust option.
+
+| | **synapz-memory** | mem0 | neural-memory | supermemory |
+|---|---|---|---|---|
+| Language | **Rust** | Python | Python | TypeScript |
+| Crash-safe writes (`fsync` WAL) | **✅ core guarantee** | — | — | — |
+| Offline reads | ✅ ranked local scan | partial | ✅ fully | local mode |
+| Cloud backend | Supabase + pgvector | pluggable | none (graph file) | Cloudflare + PG |
+| Semantic search | ✅ pgvector RPC | ✅ hybrid+entity | spreading activation | ✅ graph |
+| Footprint | **1 small crate** | platform | 63 tools + UI | engine + app |
+| Best when | you can't afford to lose a write | rich extraction/entity graph | offline, no embedding bill | scale + app/UX |
+
+This is not "synapz-memory beats them at everything" — mem0 and supermemory are full
+platforms with far more surface. The claim is narrower and real: **if losing a save is
+unacceptable, this is the engine that's built for it**, with the lowest footprint of the four.
+
+## Benchmark
+
+Local hot-path (no network), via `cargo run --release --example bench`. These are the
+operations on every `save()`, independent of backend latency:
+
+| Operation (1000 entries) | Cost | Note |
+|---|---|---|
+| `enqueue` (fsync + dedup) | ~fsync-bound per op | durable disk write — the cost of crash-safety |
+| `search_local` (ranked recall) | single-digit ms | token-overlap + recency, full scan |
+| dedup reject (worst case) | sub-ms | full-queue scan, no write |
+
+`enqueue` latency is dominated by `fsync` (a durable disk flush), not by synapz-memory's
+own logic — that's the deliberate trade for never losing a write. Memory workloads save a
+handful of times per minute, so it's invisible in practice. Run the example on your own
+disk for real numbers.
 
 ## Tests
 

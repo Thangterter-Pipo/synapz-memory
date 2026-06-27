@@ -153,7 +153,39 @@ impl SupabaseMemory {
         Ok(())
     }
 
-    /// Fetch N most recent memories (all agents).
+    /// Bulk-insert many `(content, role, context)` rows in a **single** REST request.
+    /// PostgREST accepts a JSON array, so N memories cost one round-trip instead of N —
+    /// this is what `MemoryBrain::flush` uses to drain the write-ahead queue fast.
+    /// Returns the number of rows sent. No-op (returns 0) for an empty slice.
+    pub async fn remember_many(
+        &self,
+        rows: &[(String, String, serde_json::Value)],
+    ) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let payload: Vec<InsertPayload> = rows
+            .iter()
+            .map(|(content, role, metadata)| InsertPayload {
+                content: content.clone(),
+                role: role.clone(),
+                metadata: metadata.clone(),
+            })
+            .collect();
+
+        let req = self
+            .client
+            .post(format!("{}/rest/v1/memories", self.url))
+            .header("Prefer", "return=minimal")
+            .json(&payload);
+        let resp = self.auth_headers(req).send().await?;
+
+        if !resp.status().is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Supabase batch insert ({} rows) failed: {body}", rows.len()));
+        }
+        Ok(rows.len())
+    }
     pub async fn fetch_recent(&self, limit: usize) -> Result<Vec<Memory>> {
         let req = self
             .client
@@ -420,18 +452,28 @@ impl SupabaseMemory {
         }))
     }
 
-    /// Generate embedding for text using any OpenAI-compatible endpoint.
-    /// Returns 384-dim vector (using text-embedding model).
-    /// Set EMBEDDING_API_URL env var to override (default: http://127.0.0.1:8000).
+    /// Generate an embedding for `text` via any OpenAI-compatible endpoint.
+    ///
+    /// Dimension and model are configurable so this matches whatever `vector(N)` your
+    /// `memories.embedding` column uses (mismatched dims make pgvector reject the row):
+    /// - `EMBEDDING_DIM`   — output dimensions (default 1536, matches text-embedding-3-small).
+    /// - `EMBEDDING_MODEL` — model name (default "text-embedding-3-small").
+    /// - `EMBEDDING_API_URL` / `NINEROUTER_URL` — endpoint (default http://localhost:20128).
     pub async fn generate_embedding(&self, text: &str) -> Result<Vec<f32>> {
         let api_url = std::env::var("EMBEDDING_API_URL")
             .or_else(|_| std::env::var("NINEROUTER_URL"))
             .unwrap_or_else(|_| "http://localhost:20128".to_string());
+        let model = std::env::var("EMBEDDING_MODEL")
+            .unwrap_or_else(|_| "text-embedding-3-small".to_string());
+        let dim: usize = std::env::var("EMBEDDING_DIM")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1536);
 
         let payload = serde_json::json!({
-            "model": "text-embedding-3-small",
+            "model": model,
             "input": text,
-            "dimensions": 384,
+            "dimensions": dim,
         });
 
         let mut req = self
@@ -464,8 +506,8 @@ impl SupabaseMemory {
             .filter_map(|v| v.as_f64().map(|f| f as f32))
             .collect();
 
-        if vec.len() != 384 {
-            return Err(anyhow!("Expected 384-dim embedding, got {}", vec.len()));
+        if vec.len() != dim {
+            return Err(anyhow!("Expected {dim}-dim embedding, got {}", vec.len()));
         }
 
         Ok(vec)
